@@ -1,23 +1,17 @@
-"""Connections are opened per repository operation, never shared across requests."""
+"""SQLAlchemy Core engine; MySQL Connector/Python provides the DBAPI driver."""
 import os
-from contextlib import contextmanager
+from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 
-
-@contextmanager
-def connection():
-    import mysql.connector
-
-    conn = mysql.connector.connect(
+engine = create_engine(
+    URL.create(
+        "mysql+mysqlconnector",
+        username=os.getenv("DB_USER", "maker_checker"),
+        password=os.getenv("DB_PASSWORD", ""),
         host=os.getenv("DB_HOST", "127.0.0.1"),
         port=int(os.getenv("DB_PORT", "3306")),
-        user=os.getenv("DB_USER", "maker_checker"),
-        password=os.getenv("DB_PASSWORD", ""),
         database=os.getenv("DB_NAME", "maker_checker"),
-        autocommit=False,
-        connection_timeout=5,
-        time_zone="+00:00",
-    )
-    try:
-        yield conn
-    finally:
-        conn.close()
+    ),
+    connect_args={"connection_timeout": 5, "time_zone": "+00:00"},
+    pool_pre_ping=True,
+)

@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from app import app
+from fastapi.testclient import TestClient
 import repository
 
 MAKER = {"X-User-Role": "MAKER"}
@@ -17,7 +18,7 @@ FORM = {"application_name": "Access request", "applicant_name": "Alex",
 
 class WorkflowTests(TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = TestClient(app)
         self.records = {}
         self.writes = 0
         self.locked = []
@@ -61,31 +62,31 @@ class WorkflowTests(TestCase):
     def test_full_workflow(self):
         result = self.create()
         self.assertEqual(result.status_code, 201)
-        self.assertEqual(result.json["status"], "DRAFT")
-        self.assertEqual(result.json["created_date"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(result.json()["status"], "DRAFT")
+        self.assertEqual(result.json()["created_date"], "2026-01-01T00:00:00+00:00")
         path = URL + "/1"
-        self.assertEqual(self.client.get(path, headers=MAKER).json["application_name"], "")
+        self.assertEqual(self.client.get(path, headers=MAKER).json()["application_name"], "")
         edited = self.client.put(path, json=FORM, headers=MAKER)
-        self.assertEqual(edited.json["id"], 1)
+        self.assertEqual(edited.json()["id"], 1)
         self.assertEqual(len(self.records), 1)
         submitted = self.client.post(path + "/submit", headers=MAKER)
-        self.assertEqual(submitted.json["status"], "PENDING_CHECKER")
-        self.assertEqual(self.client.get(path, headers=CHECKER).json["description"], FORM["description"])
+        self.assertEqual(submitted.json()["status"], "PENDING_CHECKER")
+        self.assertEqual(self.client.get(path, headers=CHECKER).json()["description"], FORM["description"])
         approved = self.client.post(path + "/approve", headers=CHECKER)
-        self.assertEqual(approved.json["status"], "CLOSED")
-        self.assertEqual(self.client.get(URL, headers=MAKER).json[0]["status"], "CLOSED")
+        self.assertEqual(approved.json()["status"], "CLOSED")
+        self.assertEqual(self.client.get(URL, headers=MAKER).json()[0]["status"], "CLOSED")
         self.assertEqual(self.locked, [1, 1, 1])
 
     def test_direct_submit(self):
         result = self.create(dict(FORM, status="PENDING_CHECKER"))
         self.assertEqual(result.status_code, 201)
-        self.assertEqual(result.json["status"], "PENDING_CHECKER")
+        self.assertEqual(result.json()["status"], "PENDING_CHECKER")
 
     def test_atomic_form_submit(self):
         self.create()
         result = self.client.post(URL + "/1/submit", json=FORM, headers=MAKER)
-        self.assertEqual(result.json["status"], "PENDING_CHECKER")
-        self.assertEqual(result.json["application_name"], FORM["application_name"])
+        self.assertEqual(result.json()["status"], "PENDING_CHECKER")
+        self.assertEqual(result.json()["application_name"], FORM["application_name"])
         self.assertEqual(self.writes, 2)
 
     def test_reject_no_write(self):
@@ -94,7 +95,7 @@ class WorkflowTests(TestCase):
         writes = self.writes
         result = self.client.post(URL + "/1/reject", headers=CHECKER)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json["application"]["status"], "PENDING_CHECKER")
+        self.assertEqual(result.json()["application"]["status"], "PENDING_CHECKER")
         self.assertEqual(before, self.records)
         self.assertEqual(writes, self.writes)
 
@@ -137,6 +138,5 @@ class WorkflowTests(TestCase):
     def test_http_errors(self):
         self.assertEqual(self.client.get(URL + "/999", headers=MAKER).status_code, 404)
         self.assertEqual(self.client.post(URL + "/999/approve", headers=CHECKER).status_code, 404)
-        self.assertEqual(self.client.post(URL, data="bad", headers=MAKER).status_code, 415)
-        self.assertEqual(self.client.post(URL, data="{", headers=MAKER,
-                                          content_type="application/json").status_code, 400)
+        self.assertEqual(self.client.post(URL, content="bad", headers=MAKER).status_code, 415)
+        self.assertEqual(self.client.post(URL, content="{", headers={**MAKER, "Content-Type": "application/json"}).status_code, 400)

@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase, skipUnless
 
 from app import app
-from db import connection
+from fastapi.testclient import TestClient
+from db import engine
+from sqlalchemy import text
 
 URL = "/api/v1/applications"
 MAKER = {"X-User-Role": "MAKER"}
@@ -19,36 +21,31 @@ FORM = {"application_name": "Integration test", "applicant_name": "Test",
 @skipUnless(os.getenv("RUN_MYSQL_TESTS") == "1", "Set RUN_MYSQL_TESTS=1 to test real MySQL")
 class MySQLIntegrationTests(TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = TestClient(app)
 
     def create(self, data):
         result = self.client.post(URL, json=data, headers=MAKER)
-        self.assertEqual(result.status_code, 201, result.json)
-        self.addCleanup(self.delete, result.json["id"])
-        return result.json["id"]
+        self.assertEqual(result.status_code, 201, result.json())
+        self.addCleanup(self.delete, result.json()["id"])
+        return result.json()["id"]
 
     @staticmethod
     def delete(application_id):
-        with connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("DELETE FROM applications WHERE id = %s", (application_id,))
-                conn.commit()
-            finally:
-                cursor.close()
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM applications WHERE id = :id"), {"id": application_id})
 
     def test_persist_edit_submit_reject_approve(self):
         i = self.create({})
         path = f"{URL}/{i}"
-        self.assertEqual(self.client.put(path, json=FORM, headers=MAKER).json["id"], i)
-        self.assertEqual(self.client.post(path + "/submit", headers=MAKER).json["status"], "PENDING_CHECKER")
-        before = self.client.get(path, headers=CHECKER).json
+        self.assertEqual(self.client.put(path, json=FORM, headers=MAKER).json()["id"], i)
+        self.assertEqual(self.client.post(path + "/submit", headers=MAKER).json()["status"], "PENDING_CHECKER")
+        before = self.client.get(path, headers=CHECKER).json()
         self.assertTrue(before["submitted_date"])
         self.assertEqual(self.client.post(path + "/reject", headers=CHECKER).status_code, 200)
-        self.assertEqual(self.client.get(path, headers=CHECKER).json, before)
+        self.assertEqual(self.client.get(path, headers=CHECKER).json(), before)
         self.assertEqual(self.client.post(path + "/approve", headers=CHECKER).status_code, 200)
         # A new client uses a new DB connection, proving DB persistence.
-        after = app.test_client().get(path, headers=MAKER).json
+        after = TestClient(app).get(path, headers=MAKER).json()
         self.assertEqual(after["status"], "CLOSED")
         self.assertEqual(after["approved_by"], "CHECKER")
         self.assertTrue(after["approved_date"])
@@ -57,7 +54,7 @@ class MySQLIntegrationTests(TestCase):
         i = self.create(dict(FORM, status="PENDING_CHECKER"))
 
         def approve(_):
-            with app.test_client() as client:
+            with TestClient(app) as client:
                 return client.post(f"{URL}/{i}/approve", headers=CHECKER).status_code
 
         with ThreadPoolExecutor(max_workers=2) as pool:

@@ -1,90 +1,132 @@
-"""Flask REST controllers. Run with python app.py."""
+"""FastAPI REST controllers; launch with python -m uvicorn app:app."""
+import json
+import logging
 from datetime import datetime, timezone
-from flask import Flask, jsonify, request
-from flask.json.provider import DefaultJSONProvider
-from werkzeug.exceptions import HTTPException
-from mysql.connector import Error as MySQLError
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Header, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException
+
 import service
 
-
-class UTCJSONProvider(DefaultJSONProvider):
-    @staticmethod
-    def default(value):
-        if isinstance(value, datetime):
-            return value.replace(tzinfo=timezone.utc).isoformat()
-        return DefaultJSONProvider.default(value)
+app = FastAPI(title="Maker-Checker POC", version="2.0.0")
+logger = logging.getLogger(__name__)
+Role = Annotated[str, Header(alias="X-User-Role")]
 
 
-app = Flask(__name__)
-app.json = UTCJSONProvider(app)
-app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+def response(data, status=200):
+    return JSONResponse(
+        jsonable_encoder(data, custom_encoder={
+            datetime: lambda value: (
+                value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+            ).isoformat()
+        }),
+        status_code=status,
+    )
 
 
-def role():
-    return request.headers.get("X-User-Role", "")
-
-
-def body(optional=False):
-    if optional and not request.get_data():
+async def parse_body(request: Request, optional: bool = False):
+    raw = await request.body()
+    if optional and not raw:
         return None
-    if not request.is_json:
+    if len(raw) > 64 * 1024:
+        raise service.ApiError("Request too large.", 413)
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
         raise service.ApiError("Content-Type must be application/json.", 415)
-    data = request.get_json()
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise service.ApiError("Invalid JSON.") from None
     if not isinstance(data, dict):
         raise service.ApiError("Expected a JSON object.")
     return data
 
 
-@app.errorhandler(service.ApiError)
-def business_error(error):
-    return jsonify(error=str(error)), error.status
+async def required_body(request: Request):
+    return await parse_body(request)
 
 
-@app.errorhandler(HTTPException)
-def http_error(error):
-    return jsonify(error=error.description), error.code
+async def optional_body(request: Request):
+    return await parse_body(request, optional=True)
 
 
-@app.errorhandler(MySQLError)
-def database_error(error):
-    app.logger.error("MySQL operation failed: %s", error.errno)
-    return jsonify(error="Database operation failed. Check the backend configuration."), 503
+@app.exception_handler(service.ApiError)
+async def business_error(request, error):
+    return response({"error": str(error)}, error.status)
 
 
-@app.get("/api/v1/applications")
-def list_applications():
-    return jsonify(service.list_all(role()))
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, error):
+    return response({"error": "Invalid request parameters."}, 400)
 
 
-@app.get("/api/v1/applications/<int:application_id>")
-def get_application(application_id):
-    return jsonify(service.get_one(role(), application_id))
+@app.exception_handler(HTTPException)
+async def http_error(request, error):
+    return response({"error": error.detail}, error.status_code)
 
 
-@app.post("/api/v1/applications")
-def create_application():
-    return jsonify(service.create(role(), body())), 201
+@app.exception_handler(SQLAlchemyError)
+async def database_error(request, error):
+    logger.error("Database operation failed (%s)", type(error).__name__)
+    return response({"error": "Database operation failed. Check the backend configuration."}, 503)
 
 
-@app.put("/api/v1/applications/<int:application_id>")
-def edit_application(application_id):
-    return jsonify(service.edit(role(), application_id, body()))
+BASE = "/api/v1/applications"
 
 
-@app.post("/api/v1/applications/<int:application_id>/submit")
-def submit_application(application_id):
-    return jsonify(service.submit(role(), application_id, body(optional=True)))
+def body_docs(required=True, creation=False):
+    properties = {
+        name: {"type": "string", "maxLength": limit}
+        for name, limit in service.FIELDS.items()
+    }
+    if creation:
+        properties["status"] = {"type": "string", "enum": [service.DRAFT, service.PENDING], "default": service.DRAFT}
+    return {"requestBody": {
+        "required": required,
+        "content": {"application/json": {"schema": {"type": "object", "properties": properties}}},
+    }}
 
 
-@app.post("/api/v1/applications/<int:application_id>/approve")
-def approve_application(application_id):
-    return jsonify(service.approve(role(), application_id))
+@app.get(BASE)
+def list_applications(role: Role = ""):
+    return response(service.list_all(role))
 
 
-@app.post("/api/v1/applications/<int:application_id>/reject")
-def reject_application(application_id):
-    return jsonify(service.reject(role(), application_id))
+@app.get(BASE + "/{application_id}")
+def get_application(application_id: int, role: Role = ""):
+    return response(service.get_one(role, application_id))
+
+
+@app.post(BASE, status_code=201, openapi_extra=body_docs(creation=True))
+def create_application(data: Annotated[dict, Depends(required_body)], role: Role = ""):
+    return response(service.create(role, data), 201)
+
+
+@app.put(BASE + "/{application_id}", openapi_extra=body_docs())
+def edit_application(application_id: int, data: Annotated[dict, Depends(required_body)], role: Role = ""):
+    return response(service.edit(role, application_id, data))
+
+
+@app.post(BASE + "/{application_id}/submit", openapi_extra=body_docs(required=False))
+def submit_application(application_id: int, data: Annotated[Any, Depends(optional_body)], role: Role = ""):
+    return response(service.submit(role, application_id, data))
+
+
+@app.post(BASE + "/{application_id}/approve")
+def approve_application(application_id: int, role: Role = ""):
+    return response(service.approve(role, application_id))
+
+
+@app.post(BASE + "/{application_id}/reject")
+def reject_application(application_id: int, role: Role = ""):
+    return response(service.reject(role, application_id))
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=5000)

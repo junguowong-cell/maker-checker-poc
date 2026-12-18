@@ -1,68 +1,63 @@
-"""All SQL and transaction handling lives here."""
+"""Parameterized SQL via SQLAlchemy Core, with transaction-scoped connections."""
 from contextlib import contextmanager
-from db import connection
+from sqlalchemy import text
+from db import engine
 
 
 @contextmanager
 def transaction():
-    with connection() as conn:
-        cursor = conn.cursor(dictionary=True)
-        try:
-            yield cursor
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            cursor.close()
+    # Commits on success, rolls back on exceptions, returns connection to pool.
+    with engine.begin() as conn:
+        yield conn
 
 
-def list_applications(cursor):
-    cursor.execute("SELECT id, application_number, application_name, status, created_date FROM applications ORDER BY created_date DESC, id DESC")
-    return cursor.fetchall()
+def list_applications(conn):
+    result = conn.execute(text(
+        "SELECT id, application_number, application_name, status, created_date "
+        "FROM applications ORDER BY created_date DESC, id DESC"
+    ))
+    return [dict(row) for row in result.mappings()]
 
 
-def get_application(cursor, application_id, lock=False):
-    if lock:
-        cursor.execute("SELECT * FROM applications WHERE id = %s FOR UPDATE", (application_id,))
-    else:
-        cursor.execute("SELECT * FROM applications WHERE id = %s", (application_id,))
-    return cursor.fetchone()
+def get_application(conn, application_id, lock=False):
+    statement = (
+        "SELECT * FROM applications WHERE id = :id FOR UPDATE"
+        if lock else "SELECT * FROM applications WHERE id = :id"
+    )
+    row = conn.execute(text(statement), {"id": application_id}).mappings().first()
+    return dict(row) if row is not None else None
 
 
-def create_application(cursor, number, data, status, role):
-    cursor.execute(
+def create_application(conn, number, data, status, role):
+    result = conn.execute(text(
         """INSERT INTO applications
            (application_number, application_name, applicant_name, description,
             status, created_by, updated_by, submitted_date)
-           VALUES (%s, %s, %s, %s, %s, %s, %s,
-                   CASE WHEN %s = 'PENDING_CHECKER' THEN UTC_TIMESTAMP(6) ELSE NULL END)""",
-        (number, data["application_name"], data["applicant_name"],
-         data["description"], status, role, role, status),
-    )
-    return get_application(cursor, cursor.lastrowid)
+           VALUES (:number, :application_name, :applicant_name, :description,
+                   :status, :role, :role,
+                   CASE WHEN :status = 'PENDING_CHECKER' THEN UTC_TIMESTAMP(6) ELSE NULL END)"""
+    ), {**data, "number": number, "status": status, "role": role})
+    return get_application(conn, result.lastrowid)
 
 
-def update_draft(cursor, application_id, data, status, role):
-    cursor.execute(
+def update_draft(conn, application_id, data, status, role):
+    conn.execute(text(
         """UPDATE applications
-           SET application_name = %s, applicant_name = %s, description = %s,
-               status = %s, updated_by = %s, updated_date = UTC_TIMESTAMP(6),
-               submitted_date = CASE WHEN %s = 'PENDING_CHECKER'
+           SET application_name = :application_name, applicant_name = :applicant_name,
+               description = :description, status = :status, updated_by = :role,
+               updated_date = UTC_TIMESTAMP(6),
+               submitted_date = CASE WHEN :status = 'PENDING_CHECKER'
                                      THEN UTC_TIMESTAMP(6) ELSE NULL END
-           WHERE id = %s AND status = 'DRAFT'""",
-        (data["application_name"], data["applicant_name"], data["description"],
-         status, role, status, application_id),
-    )
-    return get_application(cursor, application_id)
+           WHERE id = :id AND status = 'DRAFT'"""
+    ), {**data, "id": application_id, "status": status, "role": role})
+    return get_application(conn, application_id)
 
 
-def approve_application(cursor, application_id, role):
-    cursor.execute(
+def approve_application(conn, application_id, role):
+    conn.execute(text(
         """UPDATE applications
-           SET status = 'CLOSED', approved_by = %s, approved_date = UTC_TIMESTAMP(6),
-               updated_by = %s, updated_date = UTC_TIMESTAMP(6)
-           WHERE id = %s AND status = 'PENDING_CHECKER'""",
-        (role, role, application_id),
-    )
-    return get_application(cursor, application_id)
+           SET status = 'CLOSED', approved_by = :role, approved_date = UTC_TIMESTAMP(6),
+               updated_by = :role, updated_date = UTC_TIMESTAMP(6)
+           WHERE id = :id AND status = 'PENDING_CHECKER'"""
+    ), {"id": application_id, "role": role})
+    return get_application(conn, application_id)

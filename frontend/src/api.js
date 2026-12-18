@@ -12,13 +12,13 @@ export async function request(role, path = '', options = {}) {
     })
   } catch (error) {
     if (error.name === 'AbortError') throw error
-    throw new Error('Cannot reach the backend. Ensure Flask is running.')
+    throw new Error('Cannot reach the backend. Ensure FastAPI is running.')
   }
   let result
   try {
     result = await response.json()
   } catch {
-    throw new Error('The server returned an invalid response. Check Flask and the Vite proxy.')
+    throw new Error('The server returned an invalid response. Check FastAPI and the Vite proxy.')
   }
   if (!response.ok) throw new Error(result.error || 'Request failed.')
   return result
